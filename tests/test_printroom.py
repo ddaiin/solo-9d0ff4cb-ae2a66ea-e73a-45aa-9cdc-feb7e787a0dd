@@ -46,6 +46,30 @@ class ServerFixture:
     def get(self, path):
         return self.request("GET", path)
 
+    def get_raw(self, path, timeout=30):
+        """返回 (status, body_bytes, headers)；用于 204 长轮询。"""
+        req = urllib.request.Request(self.base + path, method="GET",
+                                     headers={"Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read(), dict(resp.headers)
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read(), dict(exc.headers)
+
+    def get_in_thread(self, path):
+        """后台发起 GET，返回 (thread, result_box)。"""
+        box = {}
+
+        def worker():
+            try:
+                box["result"] = self.get_raw(path)
+            except Exception as exc:  # pragma: no cover - 测试辅助
+                box["error"] = exc
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        return thread, box
+
     def post(self, path, body=None):
         return self.request("POST", path, body if body is not None else {})
 
@@ -421,6 +445,223 @@ class EdgeCaseTests(BaseCase):
         job = self.job(job_id)
         collation = [(c["sheet_no"], c["front_page"], c["back_page"]) for c in job["collation"]]
         self.assertEqual(collation, [(1, 1, 2), (2, 3, 4), (3, 5, None)])
+
+
+class LongPollTests(BaseCase):
+    """长轮询：首次全量 + 同步标记；之后带标记等变化。"""
+
+    def first(self) -> dict:
+        code, data = self.srv.get("/api/state/wait")
+        self.assertEqual(code, 200, data)
+        return data
+
+    def token(self, data: dict) -> tuple:
+        sync = data["sync"]
+        return sync["change_seq"], sync["db_instance"]
+
+    def wait_path(self, data: dict, timeout: float) -> str:
+        seq, inst = self.token(data)
+        return f"/api/state/wait?seq={seq}&instance={inst}&timeout={timeout}"
+
+    def test_first_read_is_full_state_with_sync_token(self):
+        doc_id = self.make_doc("首次读取", 2)
+        self.finalize(doc_id)
+        data = self.first()
+        self.assertIn("sync", data)
+        self.assertIsInstance(data["sync"]["change_seq"], int)
+        self.assertTrue(data["sync"]["db_instance"])
+        for key in ("documents", "jobs", "printers", "records", "server_time"):
+            self.assertIn(key, data)
+        self.assertEqual(len(data["printers"]), 2)
+
+        # 全量 /api/state 保留原有用法，也带同样的标记。
+        code, full = self.srv.get("/api/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(full["sync"]["db_instance"], data["sync"]["db_instance"])
+
+    def test_wait_times_out_with_204_when_nothing_changes(self):
+        data = self.first()
+        import time
+        started = time.monotonic()
+        code, body, _ = self.srv.get_raw(self.wait_path(data, 0.5))
+        elapsed = time.monotonic() - started
+        self.assertEqual(code, 204, body)
+        self.assertEqual(body, b"")
+        self.assertGreaterEqual(elapsed, 0.4)
+        self.assertLess(elapsed, 5)
+
+    def test_large_timeout_is_accepted_and_returns_on_change(self):
+        data = self.first()
+        seq, inst = self.token(data)
+        # timeout 超过 20 秒上限不报错；此处标记已落后，应立即返回而不是等 999 秒。
+        self.srv.post("/api/documents", {"title": "变化"})
+        code, body, _ = self.srv.get_raw(f"/api/state/wait?seq={seq}&instance={inst}&timeout=999")
+        self.assertEqual(code, 200, body)
+        self.assertGreater(json.loads(body)["sync"]["change_seq"], seq)
+
+    def test_invalid_timeout_rejected(self):
+        code, body, _ = self.srv.get_raw("/api/state/wait?seq=0&timeout=abc")
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(body)["code"], "invalid_field")
+
+    def test_submit_wakes_waiting_page(self):
+        data = self.first()
+        thread, box = self.srv.get_in_thread(self.wait_path(data, 15))
+        import time
+        time.sleep(0.3)  # 确认请求已进入等待
+        self.assertTrue(thread.is_alive(), "应仍在长轮询等待")
+        doc_id = self.make_doc("唤醒", 2)
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive(), "提交后等待应立刻返回")
+        code, body, _ = box["result"]
+        self.assertEqual(code, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["documents"][0]["id"], doc_id)
+        self.assertGreater(payload["sync"]["change_seq"], data["sync"]["change_seq"])
+
+    def test_change_between_snapshot_and_wait_start_is_not_lost(self):
+        """客户端拿到标记后、服务端开始等待前恰好有提交：仍须返回这次变化。"""
+        data = self.first()
+        # 模拟“已取快照、尚未开始等待”之间的提交。
+        doc_id = self.make_doc("竞态", 2)
+        code, body, _ = self.srv.get_raw(self.wait_path(data, 1))
+        self.assertEqual(code, 200, body)
+        payload = json.loads(body)
+        self.assertEqual(payload["documents"][0]["id"], doc_id)
+        self.assertGreater(payload["sync"]["change_seq"], data["sync"]["change_seq"])
+
+    def test_print_and_jam_wake_waiters(self):
+        job_id = self.finalize(self.make_doc("出纸唤醒", 4))["id"]
+        self.start(job_id, "P1")
+        data = self.first()
+        thread, box = self.srv.get_in_thread(self.wait_path(data, 15))
+        import time
+        time.sleep(0.2)
+        self.print_side(job_id, "front", 1)
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        code, body, _ = box["result"]
+        self.assertEqual(code, 200)
+        printing = next(p for p in json.loads(body)["printers"] if p["id"] == "P1")
+        self.assertTrue(printing["attempt"]["front_printed"])
+
+        data = json.loads(body)
+        thread, box = self.srv.get_in_thread(self.wait_path(data, 15))
+        time.sleep(0.2)
+        self.srv.post(f"/api/jobs/{job_id}/jam")
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        code, body, _ = box["result"]
+        self.assertEqual(code, 200)
+        jammed = next(p for p in json.loads(body)["printers"] if p["id"] == "P1")
+        self.assertEqual(jammed["state"], "jammed")
+
+    def test_no_op_requests_do_not_wake_waiters(self):
+        """幂等/校验失败的请求不算变化，不会造成空唤醒。"""
+        job_id = self.finalize(self.make_doc("幂等", 2))["id"]
+        self.start(job_id, "P1")
+        data = self.first()
+        seq, inst = self.token(data)
+        thread, box = self.srv.get_in_thread(self.wait_path(data, 0.8))
+        import time
+        time.sleep(0.2)
+        self.srv.post(f"/api/jobs/{job_id}/jam")  # 第一次卡纸：有变化，会唤醒
+        thread.join(timeout=5)
+        code, body, _ = box["result"]
+        self.assertEqual(code, 200)
+        changed = json.loads(body)
+        self.assertGreater(changed["sync"]["change_seq"], seq)
+
+        # 再次报告卡纸是幂等的，不改变数据；等待应超时返回 204。
+        thread, box = self.srv.get_in_thread(self.wait_path(changed, 0.6))
+        time.sleep(0.15)
+        self.srv.post(f"/api/jobs/{job_id}/jam")
+        thread.join(timeout=5)
+        code, body, _ = box["result"]
+        self.assertEqual(code, 204, body)
+
+    def test_finalize_stop_switch_wake_waiters(self):
+        """入队、停稳、换机每一次提交都能唤醒等待中的页面。"""
+        import time
+
+        job_id = self.finalize(self.make_doc("全流程唤醒", 4))["id"]
+        self.start(job_id, "P1")
+        self.print_side(job_id, "front", 1)
+        data = self.first()
+
+        # 卡纸 → 等待中的页面被唤醒
+        thread, box = self.srv.get_in_thread(self.wait_path(data, 15))
+        time.sleep(0.2)
+        self.srv.post(f"/api/jobs/{job_id}/jam")
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        jammed = json.loads(box["result"][1])
+        self.assertEqual(jammed["jobs"][0]["status"], "jammed")
+
+        # 停稳 → 唤醒
+        thread, box = self.srv.get_in_thread(self.wait_path(jammed, 15))
+        time.sleep(0.2)
+        self.srv.post(f"/api/jobs/{job_id}/stop")
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        stopped = json.loads(box["result"][1])
+        self.assertEqual(stopped["jobs"][0]["status"], "stopped")
+
+        # 换机派续单 → 唤醒，且另一台打印机已在打印新段
+        thread, box = self.srv.get_in_thread(self.wait_path(stopped, 15))
+        time.sleep(0.2)
+        self.srv.post(f"/api/jobs/{job_id}/switch", {})
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        switched = json.loads(box["result"][1])
+        self.assertEqual(switched["jobs"][0]["status"], "printing")
+        p2 = next(p for p in switched["printers"] if p["id"] == "P2")
+        self.assertEqual(p2["job_id"], job_id)
+
+        # 新文档入队 → 唤醒
+        thread, box = self.srv.get_in_thread(self.wait_path(switched, 15))
+        time.sleep(0.2)
+        doc_id = self.make_doc("新入队", 2)
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        queued = json.loads(box["result"][1])
+        self.assertEqual(queued["documents"][0]["id"], doc_id)
+
+    def test_old_token_returns_immediately_after_many_changes(self):
+        data = self.first()
+        for i in range(3):
+            self.make_doc(f"连续{i}", 1)
+        code, body, _ = self.srv.get_raw(self.wait_path(data, 10))
+        self.assertEqual(code, 200)
+        self.assertEqual(len(json.loads(body)["documents"]), 3)
+
+    def test_restart_changes_db_instance_and_returns_state(self):
+        data = self.first()
+        self.make_doc("重启前", 1)
+        self.srv.close()
+        self.srv = ServerFixture(self.db_path)
+        # 同一个数据库文件：同样的标记仍然有效，全量可用。
+        code, full = self.srv.get("/api/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(full["sync"]["db_instance"], data["sync"]["db_instance"])
+        self.assertEqual(len(full["documents"]), 1)
+
+    def test_new_database_with_new_instance_returns_immediately(self):
+        data = self.first()
+        old_path = self.db_path
+        # 换成另一个库（模拟数据目录被重建）：实例标记不同，旧标记必须立即失效。
+        self.srv.close()
+        self.db_path = os.path.join(self.tmp.name, "other.db")
+        self.srv = ServerFixture(self.db_path)
+        seq, inst = self.token(data)
+        code, body, _ = self.srv.get_raw(
+            f"/api/state/wait?seq={seq}&instance={inst}&timeout=5"
+        )
+        self.assertEqual(code, 200, body)
+        payload = json.loads(body)
+        self.assertNotEqual(payload["sync"]["db_instance"], inst)
+        self.assertEqual(payload["jobs"], [])
+        self.assertTrue(os.path.exists(old_path))
 
 
 class RestartTests(BaseCase):

@@ -38,10 +38,22 @@ python3 -m printroom          # 默认 0.0.0.0:8000，数据库 data/printroom.d
 ## 测试与自检
 
 ```bash
-python3 -m unittest tests.test_printroom -v   # 24 个端到端用例
+python3 -m unittest tests.test_printroom -v   # 36 个端到端用例（含长轮询）
 python3 scripts/check_ui.py                   # 静态页面与脚本引用一致性
 python3 scripts/demo.py                       # 跑通“半张卡纸”和“停稳前出纸”两条验收路径
 ```
+
+浏览器双页面验收（需要 `pip install playwright && playwright install chromium`）：
+
+```bash
+python3 scripts/acceptance_runner.py   # 起真实服务，跑空闲、交错出纸、断线恢复
+# 或对 Docker 里的服务：
+BASE=http://localhost:8000 RESTART_CMD=1 PLAYWRIGHT=1 python3 scripts/browser_acceptance.py
+```
+
+`scripts/browser_acceptance.py` 只用网页按钮和 HTTP 接口操作两个页面；
+`acceptance_runner.py` 在本地起停服务以验证断线恢复（Docker 环境里由人工
+`docker compose stop/start` 配合 `stop.flag`/`start.flag`）。
 
 测试使用临时 SQLite 数据库和随机端口，不会污染 `data/`。
 
@@ -49,7 +61,8 @@ python3 scripts/demo.py                       # 跑通“半张卡纸”和“�
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/state` | 文档、作业、打印机、出纸记录全量快照 |
+| GET | `/api/state` | 文档、作业、打印机、出纸记录全量快照（含 `sync` 同步标记） |
+| GET | `/api/state/wait` | 长轮询：首次不带参数返回全量快照 + `sync`；之后带 `seq`/`instance` 等变化，最多 20 秒；无变化返回 `204` 空响应 |
 | GET | `/api/jobs/{id}` | 单个作业（含 `collation` 装订视图） |
 | GET | `/api/documents/{id}` | 文档及页面 |
 | POST | `/api/documents` | 新建文档 `{title}` |
@@ -63,6 +76,24 @@ python3 scripts/demo.py                       # 跑通“半张卡纸”和“�
 | POST | `/api/jobs/{id}/switch` | 换机派续单 `{printer_id?}`（每个停稳段最多一份） |
 
 错误返回 `{error, code}`，常见 `code`：`printer_busy`、`not_stopped`、`sheet_mismatch`、`empty_document`。
+
+### 自动刷新：长轮询
+
+页面不再每 5 秒重拉整份队列，而是：
+
+1. 首次请求 `GET /api/state/wait`（不带标记），立即拿到完整状态和 `sync: {change_seq, db_instance}`；
+2. 之后每次请求带 `?seq=<change_seq>&instance=<db_instance>&timeout=20`；
+   服务端等到有写入提交（录稿、入队、出纸、卡纸、停稳、换机等）才返回新的全量快照，
+   等满 20 秒仍无变化则返回 `204` 空响应，页面立刻再发起下一轮；
+3. 每个成功写入的事务在**同一事务内**推进 `change_seq`，所以“取快照”和“开始等待”
+   之间发生的提交不会被漏掉：服务端先带标记取一次快照，已变化就立即返回；
+4. 等待期间服务端不持有 SQLite 连接、也不定时查库，只在本进程提交时被唤醒后再核对标记；
+   连接断开（页面关闭/刷新）时最多 0.5 秒内释放工作线程；
+5. 断线或服务重启时页面保留已渲染内容与正在输入的稿件，按 1→5 秒退避重连；
+   重连后第一次走 `/api/state` 全量读取，立即追上最新状态；
+6. 手动“刷新”按钮与每次写操作后仍走 `/api/state` 全量接口，保持原有用法。
+
+`/api/state` 与 `/api/state/wait` 的响应都会带 `sync` 标记，可直接用于下一轮长轮询。
 
 ## 数据一致性
 

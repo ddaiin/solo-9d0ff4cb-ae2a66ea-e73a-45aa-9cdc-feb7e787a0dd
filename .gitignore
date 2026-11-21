@@ -6,3 +6,6 @@ data/
 *.db-shm
 .pytest_cache/
 .DS_Store
+scripts/stop.flag
+scripts/start.flag
+scripts/ui_page_*.png

@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import os
+import secrets
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Callable, Iterator, Optional
 
 DEFAULT_DB = os.environ.get("PRINTROOM_DB", "data/printroom.db")
 
 SCHEMA = """
+-- 全局状态版本：每次有数据写入提交时 +1，作为长轮询的同步标记。
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS printers (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
@@ -118,24 +127,149 @@ def init_db(db_path: str) -> None:
             "INSERT OR IGNORE INTO printers(id, name, position) VALUES (?, ?, ?)",
             [("P1", "一号机", 1), ("P2", "二号机", 2)],
         )
-        conn.execute("PRAGMA user_version = 1")
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('change_seq', 0)"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('db_instance', ?)",
+            (secrets.token_hex(8),),
+        )
+        conn.execute("PRAGMA user_version = 2")
     finally:
         conn.close()
+
+
+def change_seq(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT value FROM meta WHERE key = 'change_seq'").fetchone()
+    return int(row["value"]) if row is not None else 0
+
+
+def db_instance(conn: sqlite3.Connection) -> str:
+    row = conn.execute("SELECT value FROM meta WHERE key = 'db_instance'").fetchone()
+    return str(row["value"]) if row is not None else ""
+
+
+def sync_token(db_path: str) -> dict[str, object]:
+    """读取当前的同步标记（只读事务，不参与写事务）。"""
+    with snapshot(db_path) as conn:
+        return {
+            "change_seq": change_seq(conn),
+            "db_instance": db_instance(conn),
+        }
 
 
 @contextmanager
 def transaction(db_path: str) -> Iterator[sqlite3.Connection]:
-    """写事务；BEGIN IMMEDIATE 让并发请求串行化。"""
+    """写事务；BEGIN IMMEDIATE 让并发请求串行化。
+
+    只有确实改动了数据的事务才推进 change_seq，并唤醒本地长轮询。
+    标记与业务写入同事务提交，因此不存在“数据已写、标记未动”的窗口；
+    重复提交等幂等请求不会产生空唤醒。
+    """
     conn = connect(db_path)
+    changed = False
     try:
         conn.execute("BEGIN IMMEDIATE")
+        before = conn.total_changes
         yield conn
+        changed = conn.total_changes != before
+        if changed:
+            conn.execute(
+                "UPDATE meta SET value = value + 1 WHERE key = 'change_seq'"
+            )
         conn.execute("COMMIT")
     except BaseException:
-        conn.execute("ROLLBACK")
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
         raise
     finally:
         conn.close()
+    if changed:
+        notify_change()
+
+
+# 进程内唤醒：本进程的每个写事务提交后递增代数并唤醒等待者；
+# 等待者只在被唤醒后短暂开连接核对标记，空闲时不查库。
+_COND = threading.Condition()
+_local_gen = 0
+_closing = False
+
+
+def notify_change() -> None:
+    global _local_gen
+    with _COND:
+        _local_gen += 1
+        _COND.notify_all()
+
+
+def request_close() -> None:
+    """服务关闭时唤醒所有等待者，避免它们在长轮询里多等 20 秒。"""
+    global _closing
+    with _COND:
+        _closing = True
+        _COND.notify_all()
+
+
+def reset_close() -> None:
+    global _closing
+    with _COND:
+        _closing = False
+
+
+def wait_for_change(
+    db_path: str,
+    after_seq: int,
+    after_instance: Optional[str],
+    timeout: float,
+    abort: Optional[Callable[[], bool]] = None,
+) -> bool:
+    """等待 change_seq 越过 after_seq，或数据库实例变化，或超时。
+
+    返回 True 表示标记已变（调用方应重新取快照），False 表示超时/关闭。
+    等待期间不持有 SQLite 连接，也不定时查库：本地提交会唤醒等待者，
+    被唤醒后才短暂开连接核对标记。若在“调用方取到标记”与“开始等待”
+    之间已有提交，代数或标记核对会立即发现，不会漏掉这次变化。
+    abort 每 0.5 秒检查一次（只读套接字状态，不查库），用于尽快释放已断开的连接。
+    """
+    with _COND:
+        if _closing:
+            return False
+        gen = _local_gen
+    # 进入等待前核对一次：覆盖“取到标记后、开始等待前”发生的提交。
+    if _token_changed(db_path, after_seq, after_instance):
+        return True
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        with _COND:
+            if _local_gen == gen:
+                _COND.wait(timeout=min(remaining, 0.5))
+            if _closing:
+                return False
+            new_gen = _local_gen
+        if new_gen != gen:
+            gen = new_gen
+            if _token_changed(db_path, after_seq, after_instance):
+                return True
+        if abort is not None and abort():
+            return False
+
+
+def _token_changed(
+    db_path: str, after_seq: int, after_instance: Optional[str]
+) -> bool:
+    try:
+        current = sync_token(db_path)
+    except sqlite3.Error:
+        # 数据库被删除/替换或暂时不可读：结束等待，让客户端重新走全量读取。
+        return True
+    if int(current["change_seq"]) != after_seq:
+        return True
+    return after_instance is not None and str(current["db_instance"]) != after_instance
 
 
 @contextmanager
@@ -143,5 +277,27 @@ def reading(db_path: str) -> Iterator[sqlite3.Connection]:
     conn = connect(db_path)
     try:
         yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def snapshot(db_path: str) -> Iterator[sqlite3.Connection]:
+    """只读事务：所有 SELECT 共享同一个 WAL 快照。
+
+    先读同步标记、再读业务数据，保证返回的标记不会比快照新——
+    否则“标记已到 N+1、数据还停在 N”会让长轮询漏掉这次变化。
+    """
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN DEFERRED")
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
     finally:
         conn.close()

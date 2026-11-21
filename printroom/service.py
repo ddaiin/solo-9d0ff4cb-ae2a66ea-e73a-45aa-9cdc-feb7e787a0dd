@@ -571,32 +571,66 @@ def _printer_dict(conn: sqlite3.Connection, printer: sqlite3.Row) -> dict[str, A
 
 
 def get_state(db_path: str) -> dict[str, Any]:
-    with db.reading(db_path) as conn:
-        documents = [
-            _document_dict(conn, d["id"])
-            for d in conn.execute("SELECT id FROM documents ORDER BY id DESC")
-        ]
-        jobs = [
-            _serialize_job(conn, j)
-            for j in conn.execute("SELECT * FROM jobs ORDER BY id DESC")
-        ]
-        printers = [
-            _printer_dict(conn, p)
-            for p in conn.execute("SELECT * FROM printers ORDER BY position")
-        ]
-        attempts = [
-            _attempt_dict(conn, a)
-            for a in conn.execute(
-                "SELECT * FROM sheet_attempts ORDER BY id DESC LIMIT 500"
-            )
-        ]
-        return {
-            "documents": documents,
-            "jobs": jobs,
-            "printers": printers,
-            "records": attempts,
-            "server_time": now_iso(),
-        }
+    """全量快照。响应里的 sync 标记可用于 /api/state/wait 长轮询。"""
+    with db.snapshot(db_path) as conn:
+        token = {"change_seq": db.change_seq(conn), "db_instance": db.db_instance(conn)}
+        data = _state_payload(conn)
+    data["sync"] = token
+    return data
+
+
+def get_state_once(db_path: str, after: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """带标记读取：标记未变返回 None（快照与标记取自同一只读事务）。
+
+    先读标记、再读数据且同处一个事务，所以返回的标记不会比快照新：
+    客户端拿到的标记足以覆盖它看到的全部数据，下一次等待不会漏掉变化。
+    """
+    with db.snapshot(db_path) as conn:
+        token = {"change_seq": db.change_seq(conn), "db_instance": db.db_instance(conn)}
+        if _token_matches(token, after):
+            return None
+        data = _state_payload(conn)
+    data["sync"] = token
+    return data
+
+
+def _token_matches(token: dict[str, Any], after: dict[str, Any]) -> bool:
+    try:
+        after_seq = int(after.get("change_seq"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    after_instance = after.get("db_instance")
+    if after_instance is not None and str(after_instance) != str(token["db_instance"]):
+        return False
+    return int(token["change_seq"]) == after_seq
+
+
+def _state_payload(conn: sqlite3.Connection) -> dict[str, Any]:
+    documents = [
+        _document_dict(conn, d["id"])
+        for d in conn.execute("SELECT id FROM documents ORDER BY id DESC")
+    ]
+    jobs = [
+        _serialize_job(conn, j)
+        for j in conn.execute("SELECT * FROM jobs ORDER BY id DESC")
+    ]
+    printers = [
+        _printer_dict(conn, p)
+        for p in conn.execute("SELECT * FROM printers ORDER BY position")
+    ]
+    attempts = [
+        _attempt_dict(conn, a)
+        for a in conn.execute(
+            "SELECT * FROM sheet_attempts ORDER BY id DESC LIMIT 500"
+        )
+    ]
+    return {
+        "documents": documents,
+        "jobs": jobs,
+        "printers": printers,
+        "records": attempts,
+        "server_time": now_iso(),
+    }
 
 
 def get_job(db_path: str, job_id: int) -> dict[str, Any]:

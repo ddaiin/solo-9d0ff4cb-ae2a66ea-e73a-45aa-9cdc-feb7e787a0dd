@@ -1,6 +1,19 @@
 "use strict";
 
-const state = { data: null, editingDocId: null, busy: false, clearPageDraft: false, focusPage: false };
+const state = {
+  data: null,
+  sync: null,          // 服务端给的同步标记 {change_seq, db_instance}
+  editingDocId: null,
+  busy: false,
+  clearPageDraft: false,
+  focusPage: false,
+  loop: 0,             // 每轮长轮询自增，用于丢弃过期的响应
+  timer: null,
+  inflight: null,      // 当前长轮询请求的 AbortController
+  online: true,
+  retryMs: 1000,
+  needsFull: false,    // 断线后先全量追上，再恢复长轮询
+};
 
 const STATUS_TEXT = {
   draft: "草稿",
@@ -44,13 +57,14 @@ function fmtTime(iso) {
   return d.toLocaleString("zh-CN", { hour12: false });
 }
 
-async function api(method, path, body) {
-  const options = { method, headers: { "Accept": "application/json" } };
+async function api(method, path, body, extra) {
+  const options = { method, headers: { "Accept": "application/json" }, ...(extra || {}) };
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
   }
   const resp = await fetch(path, options);
+  if (resp.status === 204) return null; // 长轮询：等待期间没有变化
   let payload = null;
   try { payload = await resp.json(); } catch (_) { /* ignore */ }
   if (!resp.ok) {
@@ -77,47 +91,152 @@ async function act(fn, okMessage) {
   try {
     await fn();
     if (okMessage) showBanner(okMessage, "ok");
-    await refresh();
   } catch (err) {
     showBanner(err.message);
-    await refresh();
   } finally {
     state.busy = false;
   }
+  // 提交后立刻用全量接口拉一次；仍在等待的页面由长轮询获得同一变化。
+  await refresh();
 }
 
-async function refresh() {
-  try {
-    // 自动刷新时保留正在输入的内容与焦点，避免 5 秒轮询打断录入。
-    const pageInput = document.getElementById("page-input");
-    const titleInput = document.getElementById("doc-title");
-    const saved = {
-      page: pageInput ? pageInput.value : null,
-      pageFocused: pageInput ? document.activeElement === pageInput : false,
-      title: titleInput ? titleInput.value : null,
-      titleFocused: titleInput ? document.activeElement === titleInput : false,
-    };
+// 读取当前输入框内容，供重绘后原样恢复。
+function captureDrafts() {
+  const pageInput = document.getElementById("page-input");
+  const titleInput = document.getElementById("doc-title");
+  return {
+    page: pageInput ? pageInput.value : null,
+    pageFocused: pageInput ? document.activeElement === pageInput : false,
+    pageStart: pageInput && pageInput.selectionStart !== null ? pageInput.selectionStart : null,
+    pageEnd: pageInput && pageInput.selectionEnd !== null ? pageInput.selectionEnd : null,
+    title: titleInput ? titleInput.value : null,
+    titleFocused: titleInput ? document.activeElement === titleInput : false,
+    titleStart: titleInput && titleInput.selectionStart !== null ? titleInput.selectionStart : null,
+    titleEnd: titleInput && titleInput.selectionEnd !== null ? titleInput.selectionEnd : null,
+  };
+}
 
-    const data = await api("GET", "/api/state");
-    state.data = data;
-    document.getElementById("server-time").textContent = "服务器时间 " + fmtTime(data.server_time);
-    render();
-
-    const newPage = document.getElementById("page-input");
-    if (newPage && (saved.page !== null || state.clearPageDraft)) {
-      newPage.value = state.clearPageDraft ? "" : saved.page;
-      if (state.focusPage || (!state.clearPageDraft && saved.pageFocused)) newPage.focus();
+function restoreDrafts(saved) {
+  const newPage = document.getElementById("page-input");
+  if (newPage && (saved.page !== null || state.clearPageDraft)) {
+    newPage.value = state.clearPageDraft ? "" : saved.page;
+    if (state.focusPage || (!state.clearPageDraft && saved.pageFocused)) {
+      newPage.focus();
+      if (!state.clearPageDraft && saved.pageStart !== null) {
+        try { newPage.setSelectionRange(saved.pageStart, saved.pageEnd); } catch (_) { /* ignore */ }
+      }
     }
-    const newTitle = document.getElementById("doc-title");
-    if (newTitle && saved.title !== null) {
-      newTitle.value = saved.title;
-      if (saved.titleFocused) newTitle.focus();
-    }
-    state.clearPageDraft = false;
-    state.focusPage = false;
-  } catch (err) {
-    showBanner("无法连接服务：" + err.message);
   }
+  const newTitle = document.getElementById("doc-title");
+  if (newTitle && saved.title !== null) {
+    newTitle.value = saved.title;
+    if (saved.titleFocused) {
+      newTitle.focus();
+      if (saved.titleStart !== null) {
+        try { newTitle.setSelectionRange(saved.titleStart, saved.titleEnd); } catch (_) { /* ignore */ }
+      }
+    }
+  }
+  state.clearPageDraft = false;
+  state.focusPage = false;
+}
+
+// 把服务端返回的快照应用到页面；保留正在输入的内容与焦点。
+function applyState(data) {
+  const saved = captureDrafts();
+  state.data = data;
+  state.sync = data.sync || state.sync;
+  document.getElementById("server-time").textContent = "服务器时间 " + fmtTime(data.server_time);
+  render();
+  restoreDrafts(saved);
+}
+
+function waitPath() {
+  const params = new URLSearchParams({ timeout: "20" });
+  if (state.sync) {
+    params.set("seq", String(state.sync.change_seq));
+    if (state.sync.db_instance) params.set("instance", state.sync.db_instance);
+  }
+  return `/api/state/wait?${params.toString()}`;
+}
+
+function setOnline(online, message) {
+  if (state.online === online) {
+    if (!online && message) showBanner(message); // 断线期间持续提示
+    return;
+  }
+  state.online = online;
+  if (!online) showBanner(message || "连接中断，正在自动重连…");
+  else showBanner("已重新连接，状态已同步", "ok");
+}
+
+function scheduleNext(delay) {
+  if (state.timer) clearTimeout(state.timer);
+  state.timer = setTimeout(pollLoop, delay);
+}
+
+let refreshing = false;
+let refreshAgain = false;
+
+async function refresh() {
+  // 手动刷新或写操作后：丢弃当前长轮询，用全量接口立即读取。
+  if (refreshing) { refreshAgain = true; return; }
+  refreshing = true;
+  state.loop += 1; // 让被中断的旧请求不再调度
+  if (state.inflight) state.inflight.abort();
+  if (state.timer) clearTimeout(state.timer);
+  state.inflight = null;
+  try {
+    const data = await api("GET", "/api/state");
+    state.retryMs = 1000;
+    state.needsFull = false;
+    setOnline(true);
+    applyState(data);
+  } catch (err) {
+    state.needsFull = true; // 恢复后先走全量接口
+    setOnline(false, "无法连接服务（" + err.message + "），正在自动重连…");
+    const delay = state.retryMs;
+    state.retryMs = Math.min(state.retryMs * 2, 5000);
+    scheduleNext(delay);
+    return;
+  } finally {
+    refreshing = false;
+  }
+  if (refreshAgain) { refreshAgain = false; return refresh(); }
+  scheduleNext(0); // 随后继续长轮询
+}
+
+async function pullOnce() {
+  // 断线后的第一次请求走全量接口：不等待、拿回完整状态与最新标记。
+  if (state.needsFull) return refresh();
+  const ticket = ++state.loop;
+  const controller = new AbortController();
+  state.inflight = controller;
+  try {
+    const data = await api("GET", waitPath(), undefined, { signal: controller.signal });
+    if (ticket !== state.loop) return; // 已有更新的请求接管
+    state.retryMs = 1000;
+    setOnline(true);
+    if (data) applyState(data); // 200：首次或检测到变化；204 时 data 为 null
+    scheduleNext(0);
+  } catch (err) {
+    if (ticket !== state.loop) return; // 被主动中断（写操作后的 refresh）
+    if (err.name === "AbortError") { scheduleNext(0); return; }
+    // 断线/服务重启：保留页面与正在输入的稿件，按退避重试；
+    // 重连后的第一次请求走全量接口，拿回完整状态并追上最新变化。
+    state.needsFull = true;
+    setOnline(false, "无法连接服务（" + err.message + "），正在自动重连…");
+    const delay = state.retryMs;
+    state.retryMs = Math.min(state.retryMs * 2, 5000);
+    scheduleNext(delay);
+  } finally {
+    if (ticket === state.loop) state.inflight = null;
+  }
+}
+
+function pollLoop() {
+  state.timer = null;
+  pullOnce();
 }
 
 // ---------------------------------------------------------------- 文档录入
@@ -383,5 +502,10 @@ document.getElementById("doc-form").addEventListener("submit", async (event) => 
 
 document.getElementById("refresh").addEventListener("click", () => refresh());
 
-refresh();
-setInterval(() => { if (!state.busy) refresh(); }, 5000);
+// 标签页恢复可见或网络恢复时，立即全量追上最新状态（等到期前不必等长轮询）。
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refresh();
+});
+window.addEventListener("online", () => refresh());
+
+pollLoop();
